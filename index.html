@@ -1449,7 +1449,7 @@ async function renderPage(n){
   pdfCvs.height=annCvs.height=vp.height;
   symLayer.style.width=vp.width+'px'; symLayer.style.height=vp.height+'px';
   pdfCtx.clearRect(0,0,pdfCvs.width,pdfCvs.height);
-  annCtx.clearRect(0,0,annCvs.width,annCvs.height);
+  // Don't wipe annotations here — restoreAnns handles that correctly
   pdfCtx.filter = inverted ? 'invert(1)' : 'none';
   await page.render({canvasContext:pdfCtx,viewport:vp}).promise;
   restoreAnns(n); drawOverlays();
@@ -1473,6 +1473,8 @@ function var_canvas_bg(){ return '#f5f0e8'; }
 
 function saveAnns(n){ pageAnns[n]=annCtx.getImageData(0,0,annCvs.width,annCvs.height); pageSyms[n]=[...placedSyms]; }
 function restoreAnns(n){
+  // Always clear ann canvas first so we start clean
+  annCtx.clearRect(0,0,annCvs.width,annCvs.height);
   placedSyms=pageSyms[n]?[...pageSyms[n]]:[];
   symLayer.innerHTML='';
   placedSyms.forEach(s=>renderOneSym(s));
@@ -3469,7 +3471,8 @@ function saveCurrentSession(){
 }
 
 function buildSessionSnapshot(name){
-  if(pdfDoc) saveAnns(curPage);
+  // Always capture current page annotations before snapshotting
+  saveAnns(curPage);
   const pdfThumb  = pdfCvs.width>0 ? pdfCvs.toDataURL('image/jpeg',.3) : null;
   return {
     id: Date.now(), name, savedAt: new Date().toISOString(),
@@ -3538,26 +3541,36 @@ function loadSession(i){
   document.getElementById('s-syms').textContent=placedSyms.length;
   const sn=document.getElementById('snotes'); if(sn) sn.value=s.notes||'';
   pageAnns={};
-  if(s.pageAnnotations){
-    Object.entries(s.pageAnnotations).forEach(([pg,dataURL])=>{
-      const img=new Image();
-      img.onload=()=>{
-        const tmp=document.createElement('canvas'); tmp.width=img.width; tmp.height=img.height;
-        tmp.getContext('2d').drawImage(img,0,0);
-        pageAnns[parseInt(pg)]=tmp.getContext('2d').getImageData(0,0,tmp.width,tmp.height);
-        if(parseInt(pg)===(s.currentPage||1)) annCtx.putImageData(pageAnns[parseInt(pg)],0,0);
-      };
-      img.src=dataURL;
-    });
-  }
-  if(s.pdf&&s.pdf.startsWith('data:')){
-    currentPDFBase64=s.pdf; currentPDFName=s.pdfName||'restored.pdf';
-    fetch(s.pdf).then(r=>r.blob()).then(blob=>{
-      loadPDF(new File([blob],currentPDFName,{type:'application/pdf'}));
-    });
-  } else if(s.pdfName){
-    showToast('Loaded — please re-open "'+s.pdfName+'"',5000,'#d4a030');
-  }
+  // Load all annotation images first, then open the PDF
+  // Using Promise.all so we know exactly when every page is decoded
+  const annEntries = s.pageAnnotations ? Object.entries(s.pageAnnotations) : [];
+  const annPromises = annEntries.map(([pg, dataURL]) => new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => {
+      const tmp = document.createElement('canvas');
+      tmp.width = img.width; tmp.height = img.height;
+      tmp.getContext('2d').drawImage(img, 0, 0);
+      pageAnns[parseInt(pg)] = tmp.getContext('2d').getImageData(0, 0, tmp.width, tmp.height);
+      resolve();
+    };
+    img.onerror = resolve; // don't hang if an image fails
+    img.src = dataURL;
+  }));
+
+  Promise.all(annPromises).then(() => {
+    // All annotations decoded — now open the PDF (renderPage will call restoreAnns)
+    if(s.pdf && s.pdf.startsWith('data:')){
+      currentPDFBase64 = s.pdf; currentPDFName = s.pdfName||'restored.pdf';
+      fetch(s.pdf).then(r=>r.blob()).then(blob=>{
+        loadPDF(new File([blob], currentPDFName, {type:'application/pdf'}));
+      });
+    } else {
+      // No PDF in save — just restore annotations to current canvas
+      const pg = s.currentPage || 1;
+      if(pageAnns[pg]) annCtx.putImageData(pageAnns[pg], 0, 0);
+      if(s.pdfName) showToast('Re-open "'+s.pdfName+'" to see annotations on PDF',5000,'#d4a030');
+    }
+  });
   if(libDrawerOpen) toggleLibraryDrawer();
   showToast('Session "'+s.name+'" restored');
 }
@@ -3736,20 +3749,25 @@ function restoreAutoSave(){
     document.getElementById('s-syms').textContent=placedSyms.length;
     const sn=document.getElementById('snotes'); if(sn) sn.value=snap.notes||'';
     pageAnns={};
-    if(snap.pageAnnotations){
-      Object.entries(snap.pageAnnotations).forEach(([pg,dataURL])=>{
-        const img=new Image();
-        img.onload=()=>{
-          const tmp=document.createElement('canvas'); tmp.width=img.width; tmp.height=img.height;
-          tmp.getContext('2d').drawImage(img,0,0);
-          pageAnns[parseInt(pg)]=tmp.getContext('2d').getImageData(0,0,tmp.width,tmp.height);
-          if(parseInt(pg)===(snap.currentPage||1)) annCtx.putImageData(pageAnns[parseInt(pg)],0,0);
-        };
-        img.src=dataURL;
-      });
-    }
-    if(snap.pdfName) showToast('Restored — re-open "'+snap.pdfName+'"',5000,'#d4a030');
-    else if(!document.getElementById('canvas-container').style.display||document.getElementById('canvas-container').style.display==='none') openBlank();
+    const snapEntries = snap.pageAnnotations ? Object.entries(snap.pageAnnotations) : [];
+    const snapPromises = snapEntries.map(([pg, dataURL]) => new Promise(resolve => {
+      const img = new Image();
+      img.onload = () => {
+        const tmp = document.createElement('canvas');
+        tmp.width = img.width; tmp.height = img.height;
+        tmp.getContext('2d').drawImage(img, 0, 0);
+        pageAnns[parseInt(pg)] = tmp.getContext('2d').getImageData(0,0,tmp.width,tmp.height);
+        resolve();
+      };
+      img.onerror = resolve;
+      img.src = dataURL;
+    }));
+    Promise.all(snapPromises).then(() => {
+      const pg = snap.currentPage || 1;
+      if(pageAnns[pg]) annCtx.putImageData(pageAnns[pg], 0, 0);
+      if(snap.pdfName) showToast('Restored — re-open "'+snap.pdfName+'" to see annotations on PDF',5000,'#d4a030');
+      else if(!document.getElementById('canvas-container').style.display||document.getElementById('canvas-container').style.display==='none') openBlank();
+    });
     showToast('Session restored from '+new Date(snap.savedAt).toLocaleTimeString());
   } catch(e){ showToast('Could not restore: '+e.message,4000,'#c94040'); }
 }
@@ -3816,30 +3834,35 @@ function applyBackup(backup,filename){
   const sn=document.getElementById('snotes'); if(sn) sn.value=backup.notes||'';
 
   pageAnns={};
-  if(backup.pageAnnotations){
-    Object.entries(backup.pageAnnotations).forEach(([pg,dataURL])=>{
-      const img=new Image();
-      img.onload=()=>{
-        const tmp=document.createElement('canvas'); tmp.width=img.width; tmp.height=img.height;
-        tmp.getContext('2d').drawImage(img,0,0);
-        pageAnns[parseInt(pg)]=tmp.getContext('2d').getImageData(0,0,tmp.width,tmp.height);
-        if(parseInt(pg)===(backup.currentPage||1)) annCtx.putImageData(pageAnns[parseInt(pg)],0,0);
-      };
-      img.src=dataURL;
-    });
-  }
+  const backupEntries = backup.pageAnnotations ? Object.entries(backup.pageAnnotations) : [];
+  const backupPromises = backupEntries.map(([pg, dataURL]) => new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => {
+      const tmp = document.createElement('canvas');
+      tmp.width = img.width; tmp.height = img.height;
+      tmp.getContext('2d').drawImage(img, 0, 0);
+      pageAnns[parseInt(pg)] = tmp.getContext('2d').getImageData(0,0,tmp.width,tmp.height);
+      resolve();
+    };
+    img.onerror = resolve;
+    img.src = dataURL;
+  }));
 
-  if(hasPDF){
-    currentPDFBase64=backup.pdf; currentPDFName=backup.pdfName;
-    fetch(backup.pdf).then(r=>r.blob()).then(blob=>{
-      loadPDF(new File([blob],backup.pdfName,{type:'application/pdf'}));
-    });
-    showToast('Full backup restored');
-  } else {
-    document.getElementById('canvas-container').style.display='block';
-    document.getElementById('dz').style.display='none';
-    showToast('Annotations restored — re-open "'+( backup.pdfName||'your PDF')+'"',5000,'#d4a030');
-  }
+  Promise.all(backupPromises).then(() => {
+    if(hasPDF){
+      currentPDFBase64=backup.pdf; currentPDFName=backup.pdfName;
+      fetch(backup.pdf).then(r=>r.blob()).then(blob=>{
+        loadPDF(new File([blob],backup.pdfName,{type:'application/pdf'}));
+      });
+      showToast('Full backup restored');
+    } else {
+      document.getElementById('canvas-container').style.display='block';
+      document.getElementById('dz').style.display='none';
+      const pg = backup.currentPage || 1;
+      if(pageAnns[pg]) annCtx.putImageData(pageAnns[pg], 0, 0);
+      showToast('Annotations restored — re-open "'+(backup.pdfName||'your PDF')+'"',5000,'#d4a030');
+    }
+  });
   refreshDrawer();
 }
 
