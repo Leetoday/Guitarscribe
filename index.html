@@ -1424,14 +1424,22 @@ function dzDrop(e){
   if(f && f.type==='application/pdf') loadPDF(f);
 }
 async function loadPDF(file){
+  // Always capture base64 here — regardless of how the PDF was opened
+  // (file picker, drag-drop, library, backup restore)
+  if(file instanceof File || file instanceof Blob){
+    currentPDFName = file.name || currentPDFName || 'document.pdf';
+    // Read base64 in parallel — don't await so PDF renders immediately
+    const reader = new FileReader();
+    reader.onload = ev => { currentPDFBase64 = ev.target.result; };
+    reader.readAsDataURL(file);
+  }
   const url = URL.createObjectURL(file);
   pdfDoc = await pdfjsLib.getDocument(url).promise;
   document.getElementById('dz').style.display='none';
   cc.style.display='block';
   document.getElementById('pnav').style.display='flex';
   curPage=1; await renderPage(curPage); updateStatus();
-  // Show PDF controls bar
-  showPDFControlsBar(file.name||currentPDFName||'document.pdf');
+  showPDFControlsBar(currentPDFName);
 }
 async function renderPage(n){
   if(!pdfDoc) return;
@@ -4654,8 +4662,27 @@ function savePDFLibToStorage() {
 }
 
 function savePDFToLibrary() {
-  if (!currentPDFBase64) {
+  if (!pdfDoc) {
     showToast('No PDF loaded. Open a PDF first.', 3000, '#c94040');
+    return;
+  }
+  // If base64 isn't ready yet (race condition), read it now then retry
+  if (!currentPDFBase64) {
+    showToast('Reading PDF data…', 2000);
+    // Find the file from the input element as fallback
+    const inp = document.getElementById('pdf-input');
+    const file = inp && inp.files[0];
+    if(file){
+      const r = new FileReader();
+      r.onload = ev => {
+        currentPDFBase64 = ev.target.result;
+        currentPDFName = file.name;
+        savePDFToLibrary(); // retry now that base64 is ready
+      };
+      r.readAsDataURL(file);
+      return;
+    }
+    showToast('Could not read PDF data — try closing and re-opening the file.', 5000, '#c94040');
     return;
   }
   // Check if already in library by name
